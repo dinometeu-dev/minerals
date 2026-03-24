@@ -1,0 +1,145 @@
+#!/usr/bin/env bash
+# Managed by Minerals
+
+set -uo pipefail
+
+HOOK_DIR=$(cd -- "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+
+# shellcheck source=./.minerals/common.sh
+source "$HOOK_DIR/.minerals/common.sh"
+
+save_credentials() {
+  print_title "Jira commit hook setup"
+
+  read -r -p "Jira email: " jira_email
+  read -r -s -p "Jira API key: " jira_api_key
+  printf "\n"
+  read -r -p "Jira instance (without .atlassian.net): " jira_instance
+
+  mkdir -p "$(dirname "$JIRA_CONFIG_FILE")"
+
+  {
+    printf "jira_email=%q\n" "$jira_email"
+    printf "jira_api_key=%q\n" "$jira_api_key"
+    printf "jira_instance=%q\n" "$jira_instance"
+  } > "$JIRA_CONFIG_FILE"
+
+  chmod 600 "$JIRA_CONFIG_FILE"
+  print_success "Jira credentials saved to $JIRA_CONFIG_FILE"
+}
+
+load_jira_credentials() {
+  if [[ ! -f "$JIRA_CONFIG_FILE" ]]; then
+    print_error "Jira credentials not found. Run 'minerals setup-jira --target <repo>' or '.git/hooks/commit-msg -set' first."
+    exit 1
+  fi
+
+  # shellcheck disable=SC1090
+  source "$JIRA_CONFIG_FILE"
+
+  if [[ -z "${jira_email:-}" || -z "${jira_api_key:-}" || -z "${jira_instance:-}" ]]; then
+    print_error "Jira credentials file is incomplete. Re-run setup-jira or '.git/hooks/commit-msg -set'."
+    exit 1
+  fi
+}
+
+generate_commit_message() {
+  local ticket_id
+  ticket_id=$(extract_ticket_id_from_branch)
+
+  if [[ -z "$ticket_id" ]]; then
+    print_error "Current branch name does not contain a valid Jira ticket ID."
+    print_info "Expected something like 'JIRA-123' or 'feature/JIRA-123-short-description'."
+    exit 1
+  fi
+
+  if ! command -v curl >/dev/null 2>&1; then
+    print_error "curl is required for Jira integration."
+    exit 1
+  fi
+
+  if ! command -v jq >/dev/null 2>&1; then
+    print_error "jq is required for Jira integration."
+    exit 1
+  fi
+
+  load_jira_credentials
+
+  local response_file
+  response_file=$(mktemp)
+
+  if ! run_with_spinner \
+    "Fetching Jira issue $ticket_id" \
+    "$response_file" \
+    curl -sS -u "$jira_email:$jira_api_key" \
+      -X GET "https://$jira_instance.atlassian.net/rest/api/2/issue/$ticket_id" \
+      -H "Accept: application/json"; then
+    print_log_block "Unable to reach Jira API." "$response_file"
+    rm -f "$response_file"
+    exit 1
+  fi
+
+  local issue_title
+  issue_title=$(jq -r '.fields.summary // empty' "$response_file" 2>/dev/null)
+  local error_message
+  error_message=$(jq -r '.errorMessages[0] // empty' "$response_file" 2>/dev/null)
+
+  rm -f "$response_file"
+
+  if [[ -z "$issue_title" ]]; then
+    print_error "Unable to fetch Jira issue title."
+    if [[ -n "$error_message" ]]; then
+      print_info "Jira response: $error_message"
+    else
+      print_info "Check Jira credentials, ticket permissions, and branch name."
+    fi
+    exit 1
+  fi
+
+  printf "[%s] %s\n" "$ticket_id" "$issue_title" > "$COMMIT_MSG_FILE"
+  print_success "Commit message generated: [$ticket_id] $issue_title"
+}
+
+main() {
+  load_repo_hook_config
+
+  if [[ "${1:-}" == "-set" ]]; then
+    save_credentials
+    exit 0
+  fi
+
+  COMMIT_MSG_FILE=${1:-}
+  if [[ -z "$COMMIT_MSG_FILE" || ! -f "$COMMIT_MSG_FILE" ]]; then
+    print_error "commit-msg hook did not receive a valid commit message file."
+    exit 1
+  fi
+
+  COMMIT_MSG=$(sed '/^[[:space:]]*#/d; /^[[:space:]]*$/d' "$COMMIT_MSG_FILE" | head -n 1)
+
+  print_title "Commit message validation"
+
+  if [[ -z "$COMMIT_MSG" ]]; then
+    print_info "Commit message is empty. Generating it from Jira."
+    generate_commit_message
+    run_legacy_hook_if_present "$@"
+    exit 0
+  fi
+
+  if [[ $HOOK_ALLOW_SPECIAL_MESSAGES == "true" ]] && is_special_commit_message; then
+    print_warning "Special commit message detected. Validation skipped."
+    run_legacy_hook_if_present "$@"
+    exit 0
+  fi
+
+  if [[ ! $COMMIT_MSG =~ $HOOK_COMMIT_MESSAGE_PATTERN ]]; then
+    print_error "Bad commit message format."
+    print_info "Expected pattern: $HOOK_COMMIT_MESSAGE_PATTERN"
+    print_info "Example: [JIRA-123] Add dashboard filters"
+    exit 1
+  fi
+
+  print_success "Commit message looks good."
+  run_legacy_hook_if_present "$@"
+}
+
+main "$@"

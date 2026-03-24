@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+set -euo pipefail
+resolve_source_path() {
+  local source_path=${BASH_SOURCE[0]}
+  while [[ -h "$source_path" ]]; do
+    local source_dir
+    source_dir=$(cd -P -- "$(dirname -- "$source_path")" && pwd)
+    source_path=$(readlink "$source_path")
+    if [[ $source_path != /* ]]; then
+      source_path="$source_dir/$source_path"
+    fi
+  done
+  cd -P -- "$(dirname -- "$source_path")" && pwd
+}
+SCRIPT_DIR=$(resolve_source_path)
+ROOT_DIR=$(cd -- "$SCRIPT_DIR/.." && pwd)
+# shellcheck source=../lib/ui.sh
+source "$ROOT_DIR/lib/ui.sh"
+# shellcheck source=../lib/installer.sh
+source "$ROOT_DIR/lib/installer.sh"
+# shellcheck source=../lib/jira.sh
+source "$ROOT_DIR/lib/jira.sh"
+print_usage() {
+  cat <<EOF
+${APP_DISPLAY_NAME} ${APP_VERSION}
+Usage:
+  ${APP_NAME} <command> [options]
+Commands:
+  inject       Install the managed pre-commit hook into a git repo
+  uninstall    Remove managed hooks and restore preserved originals
+  install-cli  Install the ${APP_NAME} command into a directory from PATH
+  help         Show this help
+  version      Show the current version
+Quick start:
+  ${APP_NAME} install-cli
+  ${APP_NAME} inject --target /absolute/path/to/other-repo --check 'Lint::npm run lint'
+EOF
+}
+main() {
+  local command=${1:-help}
+  case "$command" in
+    inject)
+      shift
+      inject_command "$ROOT_DIR" "$@"
+      ;;
+    uninstall)
+      shift
+      uninstall_command "$@"
+      ;;
+    install-cli)
+      shift
+      install_cli_command "$ROOT_DIR" "$@"
+      ;;
+    help|-h|--help)
+      print_usage
+      ;;
+    version|-v|--version)
+      printf '%s %s\n' "$APP_NAME" "$APP_VERSION"
+      ;;
+    *)
+      print_error "Unknown command: $command"
+      printf '\n' >&2
+      print_usage >&2
+      exit 1
+      ;;
+  esac
+}
+main "$@"

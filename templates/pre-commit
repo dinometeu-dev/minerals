@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+# Managed by Minerals
+
+set -uo pipefail
+
+HOOK_DIR=$(cd -- "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+
+# shellcheck source=./.minerals/common.sh
+source "$HOOK_DIR/.minerals/common.sh"
+
+run_project_step() {
+  local label=$1
+  local command=$2
+  local log_file
+  log_file=$(mktemp)
+
+  if ! run_with_spinner "$label" "$log_file" bash -lc "cd \"$HOOK_PROJECT_ABS_DIR\" && $command"; then
+    print_log_block "$label failed. Commit stopped." "$log_file"
+    rm -f "$log_file"
+    exit 1
+  fi
+
+  rm -f "$log_file"
+}
+
+main() {
+  load_repo_hook_config
+
+  print_title "Pre-commit checks"
+
+  if [[ ! -d "$HOOK_PROJECT_ABS_DIR" ]]; then
+    print_error "Configured project directory not found: $HOOK_PROJECT_ABS_DIR"
+    exit 1
+  fi
+
+  if ! command -v bash >/dev/null 2>&1; then
+    print_error "bash is required for hook execution."
+    exit 1
+  fi
+
+  if ! has_configured_checks; then
+    print_warning "No pre-commit checks configured in $HOOKS_CONFIG_FILE. Skipping."
+    run_legacy_hook_if_present "$@"
+    exit 0
+  fi
+
+  if ! has_matching_staged_changes; then
+    print_info "No staged files matched '$HOOK_STAGED_PATTERN'. Checks were skipped."
+    run_legacy_hook_if_present "$@"
+    exit 0
+  fi
+
+  print_info "Staged files matched '$HOOK_STAGED_PATTERN'. Running quality gate."
+
+  local total_steps=${#HOOK_CHECK_COMMANDS[@]}
+  local step_index=0
+  local label
+  local command
+
+  for command in "${HOOK_CHECK_COMMANDS[@]}"; do
+    label=${HOOK_CHECK_LABELS[$step_index]:-"Step $((step_index + 1))"}
+    run_project_step "$((step_index + 1))/$total_steps $label" "$command"
+    step_index=$((step_index + 1))
+  done
+
+  print_success "All configured checks passed. Continuing to commit message."
+  run_legacy_hook_if_present "$@"
+}
+
+main "$@"
